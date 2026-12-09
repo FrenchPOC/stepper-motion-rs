@@ -81,7 +81,7 @@ pub use config::{HomingConfig, HomingDirection, HomingPhase, HomingStrategy};
 pub use config::{LimitTriggerMode, SwitchConfig, SwitchPolarity, SwitchesConfig};
 pub use error::{Error, HomingError, Result};
 pub use motion::{Direction, MotionPhase, MotionProfile};
-pub use motor::{execute_homing_blocking, HomingExecutor, HomingSwitches};
+pub use motor::{execute_homing_blocking, HomingExecutor, HomingSwitches, SETTLE_DELAY_NS};
 pub use motor::{state, MotorSystem, StepperMotor};
 pub use motor::{LimitCallback, LimitEvent, LimitFlags, LimitHandler, LimitType};
 pub use trajectory::TrajectoryRegistry;
