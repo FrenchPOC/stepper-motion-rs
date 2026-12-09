@@ -7,6 +7,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- Switch homing no longer reverses direction at speed. Every homing phase
+  now follows a rest-to-rest trapezoidal velocity profile built from the
+  configured `max_acceleration_deg_per_sec2` (including the initial fast
+  approach start), and after a switch trigger or phase end, step pulses are
+  cut and the rotor is given `SETTLE_DELAY_NS` (10 ms) to settle before the
+  reversed phase starts from rest. Prevents stall/lost steps on the backoff
+  reversal, which left the flag on the home sensor and failed the slow
+  re-approach with `SwitchNotFound`.
+
 ### Added
 
 - Continuous bidirectional motion API for sync and async motors:

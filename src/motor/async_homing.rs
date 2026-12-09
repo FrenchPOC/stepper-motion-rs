@@ -18,6 +18,11 @@ use super::homing::{HomingExecutor, HomingSwitches};
 /// This function executes a complete homing sequence asynchronously,
 /// yielding during delays to allow other tasks to run.
 ///
+/// Each phase ramps from rest towards its cruise velocity and decelerates
+/// back to rest at planned phase ends. On a switch trigger, pulses are cut
+/// and direction is only reversed after the rotor settles, so the motor
+/// never reverses at speed.
+///
 /// # Type Parameters
 ///
 /// - `STEP`: Step pin type
@@ -120,6 +125,13 @@ where
             break;
         }
 
+        // Let the rotor ring down after a trigger/reversal before the first
+        // pulse of the new phase; no pulses are emitted while settling.
+        let settle_ns = executor.take_settle_delay_ns();
+        if settle_ns > 0 {
+            delay.delay_ns(settle_ns).await;
+        }
+
         // Generate step pulse
         step_pin.set_high().map_err(|_| MotorError::PinError)?;
         delay.delay_us(2).await;
@@ -145,6 +157,10 @@ where
             }
             // Phase changed, update direction if needed
             set_direction_async(dir_pin, executor.direction(), invert_direction)?;
+        }
+
+        if executor.is_complete() {
+            break;
         }
 
         // Async delay until next step

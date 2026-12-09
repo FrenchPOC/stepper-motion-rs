@@ -24,7 +24,7 @@ mod async_system;
 
 pub use builder::StepperMotorBuilder;
 pub use driver::StepperMotor;
-pub use homing::{execute_homing_blocking, HomingExecutor, HomingSwitches};
+pub use homing::{execute_homing_blocking, HomingExecutor, HomingSwitches, SETTLE_DELAY_NS};
 pub use limit_handler::{LimitCallback, LimitEvent, LimitFlags, LimitHandler, LimitType};
 pub use position::Position;
 pub use state::{Fault, Homing, Idle, MotorState, Moving, StateName};

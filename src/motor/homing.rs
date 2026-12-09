@@ -10,7 +10,7 @@ use crate::config::units::Degrees;
 use crate::config::{HomingConfig, HomingDirection, HomingPhase, HomingStrategy};
 use crate::config::{MechanicalConstraints, SwitchConfig};
 use crate::error::{HomingError, MotorError, Result};
-use crate::motion::Direction;
+use crate::motion::{Direction, MotionProfile};
 
 /// Switch inputs for homing.
 ///
@@ -106,6 +106,14 @@ where
     }
 }
 
+/// Delay before the first step pulse of a new homing phase, in nanoseconds.
+///
+/// When a phase ends (switch trigger or planned end), step pulses stop and
+/// the rotor brakes into the frozen stator field. This delay lets the
+/// mechanical ringing die out before the next phase starts from rest, so
+/// direction is never reversed while the rotor is still spinning.
+pub const SETTLE_DELAY_NS: u32 = 10_000_000;
+
 /// Homing executor state machine.
 ///
 /// Manages the homing sequence through various phases:
@@ -113,6 +121,14 @@ where
 /// 2. Backoff after triggering
 /// 3. Slow approach for precision
 /// 4. Move to final offset position
+///
+/// Every phase follows a rest-to-rest trapezoidal velocity profile built
+/// from the mechanical constraints' acceleration limit. Direction reversals
+/// never happen at speed: when the home switch triggers, step pulses are cut
+/// immediately and the pulse loop waits [`SETTLE_DELAY_NS`] before starting
+/// the reversed phase from rest. This prevents the rotor from losing steps
+/// on instantaneous reversals, which would leave the flag on the sensor and
+/// fail the slow re-approach.
 pub struct HomingExecutor {
     /// Homing configuration.
     config: HomingConfig,
@@ -126,14 +142,19 @@ pub struct HomingExecutor {
     total_steps: i64,
     /// Steps per degree for conversions.
     steps_per_degree: f32,
-    /// Current step interval in nanoseconds.
-    current_interval_ns: u32,
-    /// Fast approach interval (nanoseconds).
-    fast_interval_ns: u32,
-    /// Slow approach interval (nanoseconds).
-    slow_interval_ns: u32,
+    /// Rest-to-rest velocity profile for the current phase.
+    profile: MotionProfile,
+    /// Acceleration used to build phase profiles (steps/sec²).
+    accel_steps_per_sec2: f32,
+    /// Fast-phase cruise velocity (steps/sec).
+    fast_velocity_steps_per_sec: f32,
+    /// Slow-phase cruise velocity (steps/sec).
+    slow_velocity_steps_per_sec: f32,
     /// Current direction.
     direction: Direction,
+    /// A phase transition cut pulses or reversed direction; the pulse loop
+    /// must let the rotor settle before the first pulse of the new phase.
+    settle_pending: bool,
 }
 
 impl HomingExecutor {
@@ -141,20 +162,34 @@ impl HomingExecutor {
     pub fn new(config: HomingConfig, constraints: &MechanicalConstraints) -> Self {
         let steps_per_degree = constraints.steps_per_degree;
 
-        // Calculate step intervals from velocities
-        let fast_steps_per_sec = config.fast_velocity.0 * steps_per_degree;
-        let slow_steps_per_sec = config.slow_velocity.0 * steps_per_degree;
-
-        let fast_interval_ns = if fast_steps_per_sec > 0.0 {
-            (1_000_000_000.0 / fast_steps_per_sec) as u32
-        } else {
-            100_000 // 100µs default
+        // Cruise velocities in steps/sec, with fallbacks for invalid config.
+        let fast_velocity_steps_per_sec = {
+            let v = config.fast_velocity.0 * steps_per_degree;
+            if v > 0.0 {
+                v
+            } else {
+                10_000.0
+            }
+        };
+        let slow_velocity_steps_per_sec = {
+            let v = config.slow_velocity.0 * steps_per_degree;
+            if v > 0.0 {
+                v
+            } else {
+                1_000.0
+            }
         };
 
-        let slow_interval_ns = if slow_steps_per_sec > 0.0 {
-            (1_000_000_000.0 / slow_steps_per_sec) as u32
-        } else {
-            1_000_000 // 1ms default
+        // Ramp every phase with the configured mechanical acceleration. If
+        // the constraint is unusable, fall back to a quarter-second ramp to
+        // the fast velocity so homing still starts from rest.
+        let accel_steps_per_sec2 = {
+            let a = constraints.max_acceleration_steps_per_sec2;
+            if a.is_finite() && a > 0.0 {
+                a
+            } else {
+                (fast_velocity_steps_per_sec * 4.0).max(1.0)
+            }
         };
 
         // Calculate max steps for fast approach
@@ -166,6 +201,12 @@ impl HomingExecutor {
             HomingDirection::ToMax => Direction::Clockwise,
         };
 
+        let profile = MotionProfile::symmetric_trapezoidal(
+            max_travel_steps,
+            fast_velocity_steps_per_sec,
+            accel_steps_per_sec2,
+        );
+
         Self {
             config,
             phase: HomingPhase::FastApproach,
@@ -173,10 +214,12 @@ impl HomingExecutor {
             max_steps_in_phase: max_travel_steps,
             total_steps: 0,
             steps_per_degree,
-            current_interval_ns: fast_interval_ns,
-            fast_interval_ns,
-            slow_interval_ns,
+            profile,
+            accel_steps_per_sec2,
+            fast_velocity_steps_per_sec,
+            slow_velocity_steps_per_sec,
             direction,
+            settle_pending: false,
         }
     }
 
@@ -199,9 +242,30 @@ impl HomingExecutor {
     }
 
     /// Get current step interval in nanoseconds.
+    ///
+    /// Follows the current phase's velocity profile: long intervals at the
+    /// start (from rest), shortening towards the cruise interval, then
+    /// lengthening again while decelerating into a planned phase end.
     #[inline]
     pub fn current_interval_ns(&self) -> u32 {
-        self.current_interval_ns
+        debug_assert!(self.steps_in_phase >= 0);
+        debug_assert!((self.steps_in_phase as u32) < self.profile.total_steps);
+        self.profile.interval_at(self.steps_in_phase as u32)
+    }
+
+    /// Take the pending settle delay after a phase transition, in nanoseconds.
+    ///
+    /// Returns [`SETTLE_DELAY_NS`] once after each transition that cuts step
+    /// pulses or reverses direction, and `0` afterwards. The pulse loop must
+    /// wait this long (without pulsing) before the first step of the new
+    /// phase so the rotor can ring down after the previous phase.
+    pub fn take_settle_delay_ns(&mut self) -> u32 {
+        if self.settle_pending {
+            self.settle_pending = false;
+            SETTLE_DELAY_NS
+        } else {
+            0
+        }
     }
 
     /// Get total steps taken during homing.
@@ -297,8 +361,14 @@ impl HomingExecutor {
         // Calculate backoff steps
         self.max_steps_in_phase = (self.config.backoff_distance.0 * self.steps_per_degree) as i64;
 
-        // Use fast interval for backoff
-        self.current_interval_ns = self.fast_interval_ns;
+        // Rest-to-rest profile: the rotor is at rest after the settle delay
+        // and must be at rest again before the next reversal.
+        self.profile = MotionProfile::symmetric_trapezoidal(
+            self.max_steps_in_phase,
+            self.fast_velocity_steps_per_sec,
+            self.accel_steps_per_sec2,
+        );
+        self.settle_pending = true;
     }
 
     fn transition_to_slow_approach(&mut self) {
@@ -312,8 +382,13 @@ impl HomingExecutor {
         self.max_steps_in_phase =
             ((self.config.backoff_distance.0 + 10.0) * self.steps_per_degree) as i64;
 
-        // Use slow interval for precision
-        self.current_interval_ns = self.slow_interval_ns;
+        // Rest-to-rest profile for precision approach.
+        self.profile = MotionProfile::symmetric_trapezoidal(
+            self.max_steps_in_phase,
+            self.slow_velocity_steps_per_sec,
+            self.accel_steps_per_sec2,
+        );
+        self.settle_pending = true;
     }
 
     fn transition_to_offset_move(&mut self) {
@@ -336,8 +411,13 @@ impl HomingExecutor {
         // Calculate offset steps
         self.max_steps_in_phase = (self.config.home_offset.0.abs() * self.steps_per_degree) as i64;
 
-        // Use slow interval for offset move
-        self.current_interval_ns = self.slow_interval_ns;
+        // Rest-to-rest profile for the offset move.
+        self.profile = MotionProfile::symmetric_trapezoidal(
+            self.max_steps_in_phase,
+            self.slow_velocity_steps_per_sec,
+            self.accel_steps_per_sec2,
+        );
+        self.settle_pending = true;
     }
 
     /// Get the home position to set after successful homing.
@@ -350,6 +430,11 @@ impl HomingExecutor {
 ///
 /// This function executes a complete homing sequence synchronously,
 /// blocking until homing is complete or fails.
+///
+/// Each phase ramps from rest towards its cruise velocity and decelerates
+/// back to rest at planned phase ends. On a switch trigger, pulses are cut
+/// and direction is only reversed after the rotor settles, so the motor
+/// never reverses at speed.
 ///
 /// # Type Parameters
 ///
@@ -453,6 +538,13 @@ where
             break;
         }
 
+        // Let the rotor ring down after a trigger/reversal before the first
+        // pulse of the new phase; no pulses are emitted while settling.
+        let settle_ns = executor.take_settle_delay_ns();
+        if settle_ns > 0 {
+            delay.delay_ns(settle_ns);
+        }
+
         // Generate step pulse
         step_pin.set_high().map_err(|_| MotorError::PinError)?;
         delay.delay_us(2);
@@ -478,6 +570,10 @@ where
             }
             // Phase changed, update direction if needed
             set_direction(dir_pin, executor.direction(), invert_direction)?;
+        }
+
+        if executor.is_complete() {
+            break;
         }
 
         // Delay until next step
@@ -558,6 +654,7 @@ mod tests {
                 let mut sim = self.sim.borrow_mut();
                 sim.step_count += 1;
                 sim.position_steps += if sim.dir_pin_high { 1 } else { -1 };
+                sim.events.push(SimEvent::Step);
             }
             Ok(())
         }
@@ -576,6 +673,7 @@ mod tests {
             let mut sim = self.sim.borrow_mut();
             if sim.dir_pin_high != high {
                 sim.dir_transitions += 1;
+                sim.events.push(SimEvent::Dir(high));
             }
             sim.dir_pin_high = high;
         }
@@ -622,11 +720,28 @@ mod tests {
         }
     }
 
-    #[derive(Default)]
-    struct SimDelay;
+    struct SimDelay {
+        sim: Rc<RefCell<HomingSimulation>>,
+    }
+
+    impl SimDelay {
+        fn new(sim: Rc<RefCell<HomingSimulation>>) -> Self {
+            Self { sim }
+        }
+    }
 
     impl embedded_hal::delay::DelayNs for SimDelay {
-        fn delay_ns(&mut self, _ns: u32) {}
+        fn delay_ns(&mut self, ns: u32) {
+            self.sim.borrow_mut().events.push(SimEvent::Delay(ns));
+        }
+    }
+
+    /// Observable bus events, in emission order.
+    #[derive(Clone, Copy, PartialEq, Eq, Debug)]
+    enum SimEvent {
+        Step,
+        Dir(bool),
+        Delay(u32),
     }
 
     #[derive(Default)]
@@ -635,6 +750,7 @@ mod tests {
         dir_pin_high: bool,
         dir_transitions: usize,
         step_count: usize,
+        events: Vec<SimEvent>,
     }
 
     impl HomingSimulation {
@@ -740,7 +856,7 @@ mod tests {
         let mut step_pin = SimStepPin::new(sim.clone());
         let mut dir_pin = SimDirPin::new(sim.clone());
         let mut home_pin = SimHomePin::new(sim.clone());
-        let mut delay = SimDelay;
+        let mut delay = SimDelay::new(sim.clone());
 
         let mut switches: HomingSwitches<'_, SimHomePin, SimHomePin, SimHomePin> =
             HomingSwitches::new(
@@ -771,5 +887,160 @@ mod tests {
         assert!(sim.home_triggered(), "simulation should end on home switch");
         assert_eq!(sim.dir_transitions, 3);
         assert!(sim.step_count > 0);
+    }
+
+    #[test]
+    fn test_homing_phases_ramp_from_rest_and_decelerate_to_rest() {
+        let constraints = make_test_constraints();
+        let config = make_regression_homing_config();
+        let mut executor = HomingExecutor::new(config, &constraints);
+
+        // Fast approach starts from rest: the first interval is far longer
+        // than the cruise interval (90 deg/s -> 800 steps/s -> 1.25 ms).
+        let cruise_ns = 1_250_000u32;
+        let first = executor.current_interval_ns();
+        assert!(
+            first > cruise_ns * 4,
+            "first interval {first} not a ramp start"
+        );
+        for _ in 0..60 {
+            executor.step();
+        }
+        let cruised = executor.current_interval_ns();
+        assert!(
+            cruised <= cruise_ns && cruised >= cruise_ns - 10,
+            "expected cruise interval, got {cruised}",
+        );
+
+        // Trigger: a settle delay is requested exactly once, and the backoff
+        // phase restarts from rest.
+        executor.on_home_switch_triggered();
+        assert_eq!(executor.phase(), HomingPhase::Backoff);
+        assert_eq!(executor.take_settle_delay_ns(), SETTLE_DELAY_NS);
+        assert_eq!(executor.take_settle_delay_ns(), 0);
+
+        // Backoff is a 4-step triangle (0.5 deg): slow first/last intervals,
+        // faster in the middle, i.e. it decelerates back to rest.
+        let i0 = executor.current_interval_ns();
+        executor.step();
+        let i1 = executor.current_interval_ns();
+        executor.step();
+        let i2 = executor.current_interval_ns();
+        executor.step();
+        let i3 = executor.current_interval_ns();
+        assert!(i0 > i1, "backoff must ramp up: {i0} vs {i1}");
+        assert!(i3 > i2, "backoff must ramp down to rest: {i3} vs {i2}");
+
+        executor.step();
+        assert_eq!(executor.phase(), HomingPhase::SlowApproach);
+        assert_eq!(executor.take_settle_delay_ns(), SETTLE_DELAY_NS);
+    }
+
+    #[test]
+    fn test_homing_settles_before_each_reversal() {
+        let constraints = make_test_constraints();
+        let config = make_regression_homing_config();
+
+        // Same scenario as the re-approach regression test: 6 fast pulses,
+        // trigger, 4 backoff pulses, 4 slow pulses.
+        let sim = Rc::new(RefCell::new(HomingSimulation::new(6)));
+
+        let mut step_pin = SimStepPin::new(sim.clone());
+        let mut dir_pin = SimDirPin::new(sim.clone());
+        let mut home_pin = SimHomePin::new(sim.clone());
+        let mut delay = SimDelay::new(sim.clone());
+
+        let mut switches: HomingSwitches<'_, SimHomePin, SimHomePin, SimHomePin> =
+            HomingSwitches::new(
+                Some(&mut home_pin),
+                Some(SwitchConfig::default()),
+                None,
+                None,
+                None,
+                None,
+            );
+
+        let result = execute_homing_blocking(
+            &mut step_pin,
+            &mut dir_pin,
+            &mut delay,
+            &mut switches,
+            config,
+            &constraints,
+            false,
+        );
+        assert!(result.is_ok(), "homing failed: {result:?}");
+
+        let sim = sim.borrow();
+        let settles: Vec<usize> = sim
+            .events
+            .iter()
+            .enumerate()
+            .filter(|(_, e)| **e == SimEvent::Delay(SETTLE_DELAY_NS))
+            .map(|(i, _)| i)
+            .collect();
+        assert_eq!(
+            settles.len(),
+            2,
+            "expected one settle after the trigger and one after backoff",
+        );
+
+        // Trigger reversal: DIR flips, then the settle delay, then the first
+        // backoff pulse — no pulse straddles the reversal.
+        assert_eq!(sim.events[settles[0] - 1], SimEvent::Dir(true));
+        assert_eq!(sim.events[settles[0] + 1], SimEvent::Step);
+        assert_eq!(sim.events[settles[1] + 1], SimEvent::Step);
+
+        let count_steps =
+            |events: &[SimEvent]| events.iter().filter(|e| **e == SimEvent::Step).count();
+        assert_eq!(count_steps(&sim.events[..settles[0]]), 6);
+        assert_eq!(count_steps(&sim.events[settles[0]..settles[1]]), 4);
+        assert_eq!(count_steps(&sim.events[settles[1]..]), 4);
+    }
+
+    #[test]
+    fn test_homing_starting_on_switch_backs_off_and_rehomes() {
+        let constraints = make_test_constraints();
+        let config = make_regression_homing_config();
+
+        // Flag already on the sensor at start: back off first, then re-approach.
+        let sim = Rc::new(RefCell::new(HomingSimulation::new(0)));
+
+        let mut step_pin = SimStepPin::new(sim.clone());
+        let mut dir_pin = SimDirPin::new(sim.clone());
+        let mut home_pin = SimHomePin::new(sim.clone());
+        let mut delay = SimDelay::new(sim.clone());
+
+        let mut switches: HomingSwitches<'_, SimHomePin, SimHomePin, SimHomePin> =
+            HomingSwitches::new(
+                Some(&mut home_pin),
+                Some(SwitchConfig::default()),
+                None,
+                None,
+                None,
+                None,
+            );
+
+        let result = execute_homing_blocking(
+            &mut step_pin,
+            &mut dir_pin,
+            &mut delay,
+            &mut switches,
+            config,
+            &constraints,
+            false,
+        );
+        assert!(result.is_ok(), "homing failed: {result:?}");
+
+        let sim = sim.borrow();
+        assert!(sim.home_triggered(), "simulation should end on home switch");
+        assert_eq!(sim.dir_transitions, 3);
+        assert_eq!(sim.step_count, 8, "4 backoff steps + 4 slow approach steps");
+        let settles = sim
+            .events
+            .iter()
+            .filter(|e| **e == SimEvent::Delay(SETTLE_DELAY_NS))
+            .count();
+        assert_eq!(settles, 2);
     }
 }
